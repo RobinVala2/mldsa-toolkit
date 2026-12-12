@@ -11,14 +11,14 @@
 #include <gnutls/abstract.h>
 
 static void help(const char *name) {
-    fprintf(stderr, "Usage: %s -i file -o file -t file -k file -n num [-h]\n", name);
+    fprintf(stderr, "Usage: %s -i file -t file -k file -n num [-o file] [-h]\n", name);
     fprintf(stderr, "\n");
     fprintf(stderr, " -i file    File with concatenated messages to sign\n");
-    fprintf(stderr, " -o file    File where to write the signatures\n");
     fprintf(stderr, " -t file    File where to write timing data\n");
     fprintf(stderr, " -k file    File with the ML-DSA private key in PEM format\n");
     fprintf(stderr, " -n num     Length of individual messages in bytes\n");
     fprintf(stderr, " -s num     ML-DSA parameter set: 44, 65, or 87 (default: 44)\n");
+    fprintf(stderr, " -o file    Optional file where to write the signatures\n");
     fprintf(stderr, " -h         This message\n");
 }
 
@@ -122,7 +122,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!in_file_name || !out_file_name || !time_file_name || !key_file_name || !msg_len) {
+    if (!in_file_name || !time_file_name || !key_file_name || !msg_len) {
         fprintf(stderr, "Missing parameters!\n");
         help(argv[0]);
         return 1;
@@ -142,10 +142,12 @@ int main(int argc, char *argv[]) {
         goto err;
     }
 
-    out_fd = open(out_file_name, O_WRONLY|O_TRUNC|O_CREAT, 0666);
-    if (out_fd == -1){
-        fprintf(stderr, "can't open output file %s: %s\n", out_file_name, strerror(errno));
-        goto err;
+    if (out_file_name) {
+        out_fd = open(out_file_name, O_WRONLY|O_TRUNC|O_CREAT, 0666);
+        if (out_fd == -1){
+            fprintf(stderr, "can't open output file %s: %s\n", out_file_name, strerror(errno));
+            goto err;
+        }
     }
 
     time_fd = open(time_file_name, O_WRONLY|O_TRUNC|O_CREAT, 0666);
@@ -222,6 +224,11 @@ int main(int argc, char *argv[]) {
         goto err;
     }
 
+    if (out_file_name)
+        fprintf(stderr, "Saving signatures to %s\n", out_file_name);
+    else
+        fprintf(stderr, "Signature saving disabled\n");
+
     fprintf(stderr, "Using %s\n", alg_name);
     fprintf(stderr, "Signing messages...\n");
 
@@ -261,9 +268,11 @@ int main(int argc, char *argv[]) {
             goto err;
         }
 
-        if (write(out_fd, sig_data.data, sig_len) != (ssize_t)sig_len) {
-            fprintf(stderr, "Write signature error\n");
-            goto err;
+        if (out_fd >= 0) {
+            if (write(out_fd, sig_data.data, sig_len) != (ssize_t)sig_len) {
+                fprintf(stderr, "Write signature error\n");
+                goto err;
+            }
         }
 
         gnutls_free(sig_data.data);

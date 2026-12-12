@@ -80,14 +80,14 @@ uint64_t get_time_after() {
 /* ================= CLI ================= */
 
 static void help(const char *name) {
-    fprintf(stderr, "Usage: %s -i file -o file -t file -k file -n num [-s num] [-h]\n", name);
+    fprintf(stderr, "Usage: %s -i file -t file -k file -n num [-s num] [-o file] [-h]\n", name);
     fprintf(stderr, "\n");
     fprintf(stderr, " -i file    File with concatenated messages to sign\n");
-    fprintf(stderr, " -o file    File where to write the signatures\n");
     fprintf(stderr, " -t file    File where to write timing data\n");
     fprintf(stderr, " -k file    File with the ML-DSA private key in PEM format\n");
     fprintf(stderr, " -n num     Length of individual messages in bytes\n");
     fprintf(stderr, " -s num     ML-DSA parameter set: 44, 65, or 87 (default: 44)\n");
+    fprintf(stderr, " -o file    Optional file where to write the signatures\n");
     fprintf(stderr, " -h         This message\n");
 }
 
@@ -129,7 +129,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!in_file || !out_file || !time_file || !key_file || !msg_len) {
+    if (!in_file || !time_file || !key_file || !msg_len) {
         fprintf(stderr, "Missing parameters!\n");
         help(argv[0]);
         return 1;
@@ -148,10 +148,12 @@ int main(int argc, char *argv[]) {
         goto err;
     }
 
-    out_fd = open(out_file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (out_fd == -1) {
-        fprintf(stderr, "can't open output file %s: %s\n", out_file, strerror(errno));
-        goto err;
+    if (out_file) {
+        out_fd = open(out_file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (out_fd == -1) {
+            fprintf(stderr, "can't open output file %s: %s\n", out_file, strerror(errno));
+            goto err;
+        }
     }
 
     time_fd = open(time_file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -218,6 +220,11 @@ int main(int argc, char *argv[]) {
     mech_param.data = (unsigned char *)&sign_params;
     mech_param.len = sizeof(sign_params);
 
+    if (out_file)
+        fprintf(stderr, "Saving signatures to %s\n", out_file);
+    else
+        fprintf(stderr, "Signature saving disabled");
+
     fprintf(stderr, "Using ML-DSA-%d\n", mldsa_level);
     fprintf(stderr, "Signing messages...\n");
 
@@ -254,9 +261,11 @@ int main(int argc, char *argv[]) {
             goto err;
         }
 
-        if (write(out_fd, sig.data, sig.len) != (ssize_t)sig.len) {
-            fprintf(stderr, "Write signature error\n");
-            goto err;
+        if (out_fd >= 0){
+            if (write(out_fd, sig.data, sig.len) != (ssize_t)sig.len) {
+                fprintf(stderr, "Write signature error\n");
+                goto err;
+            }
         }
     }
 
