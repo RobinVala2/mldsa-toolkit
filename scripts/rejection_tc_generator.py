@@ -34,6 +34,7 @@ import csv
 import os
 import sys
 from collections import defaultdict
+import multiprocessing as mp
 from pathlib import Path
 
 from dilithium_py.ml_dsa.default_parameters import DEFAULT_PARAMETERS
@@ -51,6 +52,10 @@ MSG_SIZE = 32
 SEED_SIZE = 32
 CTX = b""
 PROGRESS_INTERVAL = 1000
+
+_WORKER_MLDSA = None
+_WORKER_FIXED_SEED = None
+_WORKER_FIXED_KEY_STATE = None
 
 
 class WindowOutput:
@@ -179,6 +184,12 @@ def parse_args():
         "--force",
         action="store_true",
         help="Overwrite existing output files in the output directory.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        help="Number of parallel candidate-generation workers. "
+            "By default, use all available CPUs.",
     )
     parser.add_argument(
         "--progress-interval",
@@ -339,11 +350,40 @@ def print_progress(candidates, output, buckets):
     )
 
 
+def init_candidate_worker(scheme_name, fixed_seed):
+    global _WORKER_MLDSA
+    global _WORKER_FIXED_SEED
+    global _WORKER_FIXED_KEY_STATE
+
+    _WORKER_MLDSA = ML_DSA(SCHEMES[scheme_name])
+
+    _WORKER_FIXED_SEED = fixed_seed
+
+    if fixed_seed is not None:
+        _pk, sk = _WORKER_MLDSA.key_derive(fixed_seed)
+        _WORKER_FIXED_KEY_STATE = prepare_key_state(
+            _WORKER_MLDSA,
+            sk,
+        )
+    else:
+        _WORKER_FIXED_KEY_STATE = None
+
+
+def generate_candidate_worker(_):
+    return generate_one_candidate(
+        _WORKER_MLDSA,
+        fixed_seed=_WORKER_FIXED_SEED,
+        fixed_key_state=_WORKER_FIXED_KEY_STATE,
+    )
+
+
 def generate_vectors(args):
     if args.num_signatures <= 0:
         error("--num-signatures must be positive")
     if args.window_size <= 0:
         error("--window-size must be positive")
+    if args.workers is not None and args.workers <= 0:
+        error("--workers must be positive")
     if args.progress_interval <= 0:
         error("--progress-interval must be positive")
 
@@ -381,19 +421,59 @@ def generate_vectors(args):
 
     candidates = 0
     try:
-        for _ in range(args.num_signatures):
-            candidate = generate_one_candidate(
-                mldsa,
-                fixed_seed=fixed_seed,
-                fixed_key_state=fixed_key_state,
+        if args.workers == 1:
+            candidate_iter = (
+                generate_one_candidate(
+                    mldsa,
+                    fixed_seed=fixed_seed,
+                    fixed_key_state=fixed_key_state,
+                )
+                for _ in range(args.num_signatures)
             )
-            candidates += 1
-            buffer_candidate(buckets, output, args.window_size, candidate)
-
-            if candidates % args.progress_interval == 0:
-                output.flush()
-                print_progress(candidates, output, buckets)
-
+            for candidate in candidate_iter:
+                candidates += 1
+                buffer_candidate(
+                    buckets,
+                    output,
+                    args.window_size,
+                    candidate,
+                )
+                if candidates % args.progress_interval == 0:
+                    output.flush()
+                    print_progress(
+                        candidates,
+                        output,
+                        buckets,
+                    )
+        else:
+            with mp.Pool(
+                processes=args.workers,
+                initializer=init_candidate_worker,
+                initargs=(
+                    args.scheme,
+                    fixed_seed,
+                ),
+            ) as pool:
+                candidate_iter = pool.imap(
+                    generate_candidate_worker,
+                    range(args.num_signatures),
+                    chunksize=100,
+                )
+                for candidate in candidate_iter:
+                    candidates += 1
+                    buffer_candidate(
+                        buckets,
+                        output,
+                        args.window_size,
+                        candidate,
+                    )
+                    if candidates % args.progress_interval == 0:
+                        output.flush()
+                        print_progress(
+                            candidates,
+                            output,
+                            buckets,
+                        )
     finally:
         output.close()
 

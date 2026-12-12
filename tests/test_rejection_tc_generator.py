@@ -21,6 +21,7 @@ def run_generator(
     window_size=5, 
     scheme="44",
     fixed_key=False,
+    workers=None,
     ):
     
     cmd = [
@@ -41,6 +42,12 @@ def run_generator(
     
     if fixed_key:
         cmd.append("--fixed-key")
+
+    if workers is not None:
+        cmd.extend([
+            "--workers",
+            str(workers),
+        ])
 
     subprocess.run(cmd, check=True)
 
@@ -593,3 +600,118 @@ def test_deterministic_signature_matches_openssl(tmp_path, scheme):
     openssl_signature = openssl_sig_path.read_bytes()
 
     assert python_signature == openssl_signature
+
+
+@pytest.mark.slow
+def test_parallel_generation_preserves_window_integrity(tmp_path):
+    out_dir = tmp_path / "vectors"
+
+    window_size = 5
+    scheme = "44"
+
+    run_generator(
+        out_dir,
+        num_signatures=500,
+        window_size=window_size,
+        scheme=scheme,
+        fixed_key=True,
+        workers=2,
+    )
+
+    rows = read_windows_csv(
+        out_dir / "windows.csv"
+    )
+
+    assert rows
+
+    mldsa = get_mldsa(scheme)
+    sig_size = mldsa._sig_size()
+
+    seeds = read_records(
+        out_dir / "keys.bin",
+        gen.SEED_SIZE,
+    )
+
+    messages = read_records(
+        out_dir / "messages.bin",
+        gen.MSG_SIZE,
+    )
+
+    signatures = read_records(
+        out_dir / "signatures.bin",
+        sig_size,
+    )
+
+    assert len(seeds) == len(messages) == len(signatures)
+
+    fixed_seed = (out_dir / "seed.bin").read_bytes()
+
+    # Fixed-key mode must still use exactly one seed.
+    assert all(
+        seed == fixed_seed
+        for seed in seeds
+    )
+
+    _pk, sk = mldsa.key_derive(fixed_seed)
+
+    key_state = gen.prepare_key_state(
+        mldsa,
+        sk,
+    )
+
+    expected_next_index = 0
+
+    for expected_window_id, row in enumerate(rows):
+        start = int(row["start_index"])
+        end = int(row["end_index"])
+        count = int(row["count"])
+        expected_rejections = int(
+            row["num_rejections"]
+        )
+
+        # Window metadata must remain contiguous.
+        assert int(row["window_id"]) == expected_window_id
+        assert count == window_size
+        assert start == expected_next_index
+        assert end == start + window_size - 1
+
+        expected_next_index = end + 1
+
+        # Most important check:
+        # every candidate inside this window must really
+        # have the rejection count claimed by windows.csv.
+        for index in range(start, end + 1):
+            signature, actual_rejections = (
+                gen.sign_and_count_rejections(
+                    mldsa,
+                    messages[index],
+                    key_state,
+                )
+            )
+
+            assert actual_rejections == expected_rejections
+            assert signature == signatures[index]
+
+
+@pytest.mark.slow
+def test_generator_workers_one_still_works(tmp_path):
+    out_dir = tmp_path / "vectors"
+
+    run_generator(
+        out_dir,
+        num_signatures=500,
+        window_size=5,
+        scheme="44",
+        fixed_key=True,
+        workers=1,
+    )
+
+    rows = read_windows_csv(
+        out_dir / "windows.csv"
+    )
+
+    assert rows
+    assert all(
+        int(row["count"]) == 5
+        for row in rows
+    )
