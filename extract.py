@@ -52,6 +52,40 @@ WAIT_FOR_FIRST_BARE_MAX_VALUE = 0
 WAIT_FOR_NON_BARE_MAX_VALUE = 1
 WAIT_FOR_SECOND_BARE_MAX_VALUE = 2
 
+_ML_DSA_WORKER_EXTRACT = None
+_ML_DSA_WORKER_CTX = None
+_ML_DSA_WORKER_SCHEME = None
+
+
+def _ml_dsa_fixed_key_worker(job):
+    sig, msg = job
+
+    return _ML_DSA_WORKER_EXTRACT._ml_dsa_reconstruct_intermediates(
+        _ML_DSA_WORKER_CTX,
+        sig,
+        msg,
+        external_mu=False,
+        deterministic=True,
+    )
+
+def _ml_dsa_seed_worker(job):
+    seed, sig, msg = job
+
+    _, sk = _ML_DSA_WORKER_SCHEME.key_derive(seed)
+
+    ctx = _ML_DSA_WORKER_EXTRACT._prepare_ml_dsa_context(
+        _ML_DSA_WORKER_SCHEME,
+        sk,
+    )
+
+    return _ML_DSA_WORKER_EXTRACT._ml_dsa_reconstruct_intermediates(
+        ctx,
+        sig,
+        msg,
+        external_mu=False,
+        deterministic=True,
+    )
+
 
 def help_msg():
     """Print help message."""
@@ -2130,6 +2164,70 @@ class Extract:
                 if i:
                     i.close()
     
+    def _ml_dsa_fixed_key_jobs(
+        self, sigs_fp, msgs_fp, sig_size, msg_size, status
+    ):
+        """Yield ML-DSA (signature, message) jobs in input-file order."""
+
+        while True:
+            sig = sigs_fp.read(sig_size)
+
+            if status is not None:
+                status[0] = sigs_fp.tell()
+
+            if not sig:
+                break
+
+            if len(sig) != sig_size:
+                raise ValueError(
+                    "Incomplete ML-DSA signature in input file."
+                )
+
+            msg = msgs_fp.read(msg_size)
+
+            if not msg or len(msg) != msg_size:
+                raise ValueError(
+                    "Incomplete ML-DSA message in input file."
+                )
+
+            yield sig, msg
+
+    def _ml_dsa_seed_jobs(
+        self, key_seeds_fp, sigs_fp, msgs_fp,
+        seed_size, sig_size, msg_size, status
+    ):
+        """Yield ML-DSA (seed, signature, message) jobs in input-file order."""
+
+        while True:
+            seed = key_seeds_fp.read(seed_size)
+            sig = sigs_fp.read(sig_size)
+
+            if status is not None:
+                status[0] = sigs_fp.tell()
+
+            msg = msgs_fp.read(msg_size)
+
+            if not seed and not sig and not msg:
+                break
+
+            if not seed or len(seed) != seed_size:
+                raise ValueError(
+                    "Incomplete ML-DSA key seed in input file."
+                )
+
+            if not sig or len(sig) != sig_size:
+                raise ValueError(
+                    "Incomplete ML-DSA signature in input file."
+                )
+
+            if not msg or len(msg) != msg_size:
+                raise ValueError(
+                    "Incomplete ML-DSA message in input file."
+                )
+
+            yield seed, sig, msg
+            
+    
     def _parse_pem_ml_dsa_key(self, sk_pem):
 
         from dilithium_py.ml_dsa.pkcs import sk_from_pem
@@ -2330,7 +2428,7 @@ class Extract:
         # y coeff domain
         y_hw = 0
         y_bits = 0
-        for c0 in self._iter_vector_coeffs(y):
+        for c0 in self._iter_vector_coeffs(y, centered=True, q=q):
             y_hw += bit_count(c0)
             y_bits += bit_length(c0)
         values["hw-y"] = y_hw
@@ -2515,42 +2613,9 @@ class Extract:
 
         times_iterator = self._get_time_from_file()
         progress = None
+        status = None
 
-        value_names = {
-            "hw-rho-prime": {"window": 17},
-            "bit-size-rho-prime": {"window": 17},
-            "rho-prime-n-zero": {"window": 17},
-            "hw-y": {"window": 30},
-            "bit-size-y": {"window": 30},
-            "y-n-zero": {"window": 30},
-            "y-n-need-reduction": {"window": 30},
-            "y-n-fully-low-bit": {"window": 30},
-            "y-n-above-low-bit-cutoff": {"window": 30},
-            "ntt-hw-y": {"window": 30},
-            "ntt-bit-size-y": {"window": 30},
-            "hw-w": {"window": 30},
-            "bit-size-w": {"window": 30},
-            "w-n-zero": {"window": 30},
-            "w-n-need-reduction": {"window": 30},
-            "w-n-fully-low-bit": {"window": 30},
-            "w-n-above-low-bit-cutoff": {"window": 30},
-            "ntt-hw-w": {"window": 30},
-            "ntt-bit-size-w": {"window": 30},
-            "hw-c-s1": {"window": 30},
-            "bit-size-c-s1": {"window": 30},
-            "c-s1-n-zero": {"window": 30},
-            "c-s1-n-need-reduction": {"window": 30},
-            "ntt-hw-c-s1": {"window": 30},
-            "ntt-bit-size-c-s1": {"window": 30},
-            "hw-c-s2": {"window": 30},
-            "bit-size-c-s2": {"window": 30},
-            "c-s2-n-zero": {"window": 30},
-            "c-s2-n-need-reduction": {"window": 30},
-            "ntt-hw-c-s2": {"window": 30},
-            "ntt-bit-size-c-s2": {"window": 30},
-            "hw-w0": {"window": 30},
-            "bit-size-w0": {"window": 30},
-        }
+        value_names = self._ml_dsa_value_names()
 
         try:
             ml_dsa_keys = open(self.ml_dsa_keys, "rb")
@@ -2559,6 +2624,12 @@ class Extract:
                 raise ValueError("No ML-DSA key found in ml-dsa-keys file.")
 
             ctx = self._prepare_ml_dsa_context(scheme, sk)
+
+            global _ML_DSA_WORKER_EXTRACT
+            global _ML_DSA_WORKER_CTX
+
+            _ML_DSA_WORKER_EXTRACT = self
+            _ML_DSA_WORKER_CTX = ctx
 
             sk_size = len(sk)
             if sk_size == 2560:
@@ -2591,30 +2662,74 @@ class Extract:
                                   kwargs=kwargs)
                 progress.start()
 
-            while True:
-                sig = sigs_fp.read(sig_size)
-                status[0] = sigs_fp.tell()
+            # while True:
+            #     sig = sigs_fp.read(sig_size)
+            #     status[0] = sigs_fp.tell()
 
-                if not sig:
-                    break
-                if len(sig) != sig_size:
-                    break
+            #     if not sig:
+            #         break
+            #     if len(sig) != sig_size:
+            #         break
 
-                msg = msgs_fp.read(msg_size)
-                if not msg or len(msg) != msg_size:
-                    break
+            #     msg = msgs_fp.read(msg_size)
+            #     if not msg or len(msg) != msg_size:
+            #         break
 
-                feats = self._ml_dsa_reconstruct_intermediates(
-                    ctx, sig, msg, external_mu=False, deterministic=True
-                )
+            #     feats = self._ml_dsa_reconstruct_intermediates(
+            #         ctx, sig, msg, external_mu=False, deterministic=True
+            #     )
 
-                v_time = next(times_iterator)
-                for k_name, v_val in feats.items():
-                    if k_name in measurements:
-                        measurements[k_name].add(v_val, v_time)
+            #     v_time = next(times_iterator)
+            #     for k_name, v_val in feats.items():
+            #         if k_name in measurements:
+            #             measurements[k_name].add(v_val, v_time)
+
+            jobs = self._ml_dsa_fixed_key_jobs(
+                sigs_fp,
+                msgs_fp,
+                sig_size,
+                msg_size,
+                status,
+            )
+
+            if self.workers == 1:
+                feats_iter = map(_ml_dsa_fixed_key_worker, jobs)
+
+                for feats in feats_iter:
+                    try:
+                        v_time = next(times_iterator)
+                    except StopIteration:
+                        raise ValueError(
+                            "Insufficient number of timing samples for ML-DSA inputs."
+                        )
+
+                    for k_name, v_val in feats.items():
+                        if k_name in measurements:
+                            measurements[k_name].add(v_val, v_time)
+
+            else:
+                with mp.Pool(self.workers) as pool:
+                    feats_iter = pool.imap(
+                        _ml_dsa_fixed_key_worker,
+                        jobs,
+                        chunksize=100,
+                    )
+
+                    for feats in feats_iter:
+                        try:
+                            v_time = next(times_iterator)
+                        except StopIteration:
+                            raise ValueError(
+                                "Insufficient number of timing samples for ML-DSA inputs."
+                            )
+
+                        for k_name, v_val in feats.items():
+                            if k_name in measurements:
+                                measurements[k_name].add(v_val, v_time)
 
         finally:
-            status[2].set()
+            if status:
+                status[2].set()
             if self.verbose:
                 progress.join()
             print()
@@ -2650,6 +2765,13 @@ class Extract:
 
         value_names = self._ml_dsa_value_names()
         scheme = self._ml_dsa_scheme_from_name(self.ml_dsa_scheme)
+
+        global _ML_DSA_WORKER_EXTRACT
+        global _ML_DSA_WORKER_SCHEME
+
+        _ML_DSA_WORKER_EXTRACT = self
+        _ML_DSA_WORKER_SCHEME = scheme
+
         sig_size = self._ml_dsa_signature_size_from_scheme(self.ml_dsa_scheme)
         msg_size = self.data_size if self.data_size else 32
         seed_size = 32
@@ -2674,41 +2796,87 @@ class Extract:
                                   kwargs=kwargs)
                 progress.start()
 
-            while True:
-                seed = key_seeds_fp.read(seed_size)
-                sig = sigs_fp.read(sig_size)
-                status[0] = sigs_fp.tell()
-                msg = msgs_fp.read(msg_size)
+            # while True:
+            #     seed = key_seeds_fp.read(seed_size)
+            #     sig = sigs_fp.read(sig_size)
+            #     status[0] = sigs_fp.tell()
+            #     msg = msgs_fp.read(msg_size)
 
-                if not seed and not sig and not msg:
-                    break
+            #     if not seed and not sig and not msg:
+            #         break
 
-                if not seed or len(seed) != seed_size:
-                    raise ValueError("Incomplete ML-DSA key seed in input file.")
+            #     if not seed or len(seed) != seed_size:
+            #         raise ValueError("Incomplete ML-DSA key seed in input file.")
 
-                if not sig or len(sig) != sig_size:
-                    raise ValueError("Incomplete ML-DSA signature in input file.")
+            #     if not sig or len(sig) != sig_size:
+            #         raise ValueError("Incomplete ML-DSA signature in input file.")
 
-                if not msg or len(msg) != msg_size:
-                    raise ValueError("Incomplete ML-DSA message in input file.")
+            #     if not msg or len(msg) != msg_size:
+            #         raise ValueError("Incomplete ML-DSA message in input file.")
 
-                _, sk = scheme.key_derive(seed)
-                ctx = self._prepare_ml_dsa_context(scheme, sk)
+            #     _, sk = scheme.key_derive(seed)
+            #     ctx = self._prepare_ml_dsa_context(scheme, sk)
 
-                feats = self._ml_dsa_reconstruct_intermediates(
-                    ctx, sig, msg, external_mu=False, deterministic=True
-                )
+            #     feats = self._ml_dsa_reconstruct_intermediates(
+            #         ctx, sig, msg, external_mu=False, deterministic=True
+            #     )
 
-                try:
-                    v_time = next(times_iterator)
-                except StopIteration:
-                    raise ValueError(
-                        "Insufficient number of timing samples for ML-DSA inputs."
+            #     try:
+            #         v_time = next(times_iterator)
+            #     except StopIteration:
+            #         raise ValueError(
+            #             "Insufficient number of timing samples for ML-DSA inputs."
+            #         )
+
+            #     for k_name, v_val in feats.items():
+            #         if k_name in measurements:
+            #             measurements[k_name].add(v_val, v_time)
+
+            jobs = self._ml_dsa_seed_jobs(
+                key_seeds_fp,
+                sigs_fp,
+                msgs_fp,
+                seed_size,
+                sig_size,
+                msg_size,
+                status,
+            )
+
+            if self.workers == 1:
+                feats_iter = map(_ml_dsa_seed_worker, jobs)
+
+                for feats in feats_iter:
+                    try:
+                        v_time = next(times_iterator)
+                    except StopIteration:
+                        raise ValueError(
+                            "Insufficient number of timing samples for ML-DSA inputs."
+                        )
+
+                    for k_name, v_val in feats.items():
+                        if k_name in measurements:
+                            measurements[k_name].add(v_val, v_time)
+
+            else:
+                with mp.Pool(self.workers) as pool:
+                    feats_iter = pool.imap(
+                        _ml_dsa_seed_worker,
+                        jobs,
+                        chunksize=100,
                     )
 
-                for k_name, v_val in feats.items():
-                    if k_name in measurements:
-                        measurements[k_name].add(v_val, v_time)
+                    for feats in feats_iter:
+                        try:
+                            v_time = next(times_iterator)
+                        except StopIteration:
+                            raise ValueError(
+                                "Insufficient number of timing samples for ML-DSA inputs."
+                            )
+
+                        for k_name, v_val in feats.items():
+                            if k_name in measurements:
+                                measurements[k_name].add(v_val, v_time)
+
         finally:
             if status:
                 status[2].set()
